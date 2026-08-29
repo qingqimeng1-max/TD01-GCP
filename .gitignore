@@ -1,0 +1,32 @@
+# Python
+venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# PyInstaller 中间产物
+build/
+*.spec.bak
+up.zip
+
+# 打包产物不放仓库（exe 走 GitHub Release，避免仓库膨胀）
+dist/
+
+# 快捷方式
+*.lnk
+
+# 试验数据不入库（筛选号等属于 GCP 受试者信息，即使是私有仓库也不上传）
+*.xlsx
+*.xls
+示例数据/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+
+# WorkBuddy
+.workbuddy/
+templates/_default.json
+dist/templates/

@@ -1,0 +1,51 @@
+{
+  "key": "稽查问题",
+  "name": "稽查问题",
+  "builtin": false,
+  "rows": [
+    {
+      "kind": "title",
+      "text": "稽查问题整改提醒"
+    },
+    {
+      "kind": "sep",
+      "text": ""
+    },
+    {
+      "kind": "text",
+      "text": "#{seq} ｜ {subject} ｜ 发现：{found_date}"
+    },
+    {
+      "kind": "sep",
+      "text": ""
+    },
+    {
+      "kind": "text",
+      "text": "{desc}"
+    },
+    {
+      "kind": "sep",
+      "text": ""
+    },
+    {
+      "kind": "text",
+      "text": "跟进：{owner}　截止：{due}"
+    },
+    {
+      "kind": "checkbox",
+      "text": ""
+    }
+  ],
+  "title_size": 20,
+  "body_size": 17,
+  "line_height": 21,
+  "title_height": 24,
+  "margin_x": 8,
+  "margin_top": 6,
+  "margin_bottom": 8,
+  "font": "simhei",
+  "checkbox": [
+    "已关闭",
+    "需要确认"
+  ]
+}
