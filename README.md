@@ -2,11 +2,21 @@
 
 把监查问题 Excel 表格一次性批量打印成 LONK PD01 热敏标签。
 
+## 下载
+
+打包好的可执行程序在 Releases 页面：
+
+**https://github.com/qingqimeng1-max/TD01-GCP-/releases**
+
+下载 `CRA-Label-Print-Tool.exe`（20.9 MB），双击即用，**无需安装 Python**。
+
+> GitHub 会把附件名里的中文截掉，所以文件名用了英文。程序本身界面是全中文的。
+
 ## 3 步使用
 
 1. 打开 **PD01** 电源，确认 Windows 已与 PD01 完成蓝牙配对
-2. 双击 `CRA监查问题打印工具.exe`
-3. 在工具内 **选择 Excel** → **开始打印**
+2. 双击 `CRA-Label-Print-Tool.exe`
+3. 点「扫描/连接」（首次约 20 秒，之后有缓存）→ **选择 Excel** → **开始打印**
 
 > Excel 必须包含「问题描述」列。其他列（筛选号、发现日期、整改跟进人等）按表头名识别，列顺序无关。
 
@@ -120,16 +130,24 @@ venv\Scripts\python.exe tools\worker_check.py    # 事件流 + 设备缓存验�
 
 | 文件 | 用途 |
 |---|---|
-| `dist/CRA监查问题打印工具.exe` | 最终交付，双击运行 |
-| `templates/` | 自定义模板目录（exe 同目录，运行时自动创建） |
+| `docs/需求任务书.md` | **任务书**：需求规格、选型决策、实测数据、变更记录 |
+| `templates/稽查问题.json` | 示例模板（标题改成「稽查问题整改提醒」的自定义模板） |
 | `app.py` | 程序入口 |
 | `config.py` | 全局参数（撕纸间隔、浓度、协议默认值） |
 | `template.py` | 模板数据模型 + 占位符渲染 + 磁盘读写 |
 | `template_editor.py` | 可视化模板管理窗口 |
+| `scrollframe.py` | 可滚动容器（界面自适应屏幕高度用） |
 | `excel_reader.py` | 读 Excel，按表头名匹配字段 |
 | `label_render.py` | 按模板渲染标签位图 |
 | `printer_worker.py` | 后台线程，BLE 一次连接、逐张打印、失败弹窗 |
 | `ui.py` | tkinter 中文界面 |
 | `vendor/timiniprint/` | 打印机驱动源码（Apache-2.0，Dejniel/TiMini-Print） |
 | `build.bat` | PyInstaller 打包脚本 |
-| `tools/*.py` | 验证/调试脚本 |
+| `tools/fetch_vendor.py` | vendor 缺失时的补装脚本（仓库已含 vendor，一般不用） |
+| `tools/preview_check.py` | 不连打印机，出 PNG 预览 |
+| `tools/dry_protocol.py` | 不连硬件，验证协议层编码 |
+| `tools/smoke_ble.py` | 完整链路：扫描+连接+打测试页 |
+| `tools/worker_check.py` | 事件流 + 设备缓存验证（需开机） |
+
+> exe 不入库（21MB 二进制会拖慢 clone），放在 Releases 页。
+> `dist/` 已被 `.gitignore` 排除。
