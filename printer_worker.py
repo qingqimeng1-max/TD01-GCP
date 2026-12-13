@@ -20,6 +20,7 @@ from typing import Any, Callable, Iterable
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from timiniprint.printing.settings import PrintSettings
 from timiniprint.devices import PrinterCatalog
 from timiniprint.printing.connected import connect_printer
 from timiniprint.raster import PixelFormat, RasterBuffer, RasterSet
@@ -33,6 +34,8 @@ from label_render import render_label, render_test_page
 
 CHOICE_RETRY = "retry"
 CHOICE_SKIP = "skip"
+CHOICE_CONFIRMED = "confirmed"
+CHOICE_PENDING = "pending"
 CHOICE_ABORT = "abort"
 
 Event = dict[str, Any]
@@ -81,9 +84,14 @@ class PrintWorker:
         """解析 PD01。已缓存则直接复用，避免每次操作都重扫 15 秒。"""
         if self._device is not None:
             return self._device
+        if not self.mac:
+            raise RuntimeError("请先扫描并选择 PD01")
         self._emit("resolving_printer", mac=self.mac)
         try:
-            self._device = await BluetoothDiscovery(self._get_catalog()).resolve_device(self.mac)
+            device = await BluetoothDiscovery(self._get_catalog()).resolve_device(self.mac)
+            if device.model_key != config.MODEL_KEY:
+                raise RuntimeError("设备型号不匹配，请重新选择 PD01")
+            self._device = device
         except Exception:
             self._device = None
             raise
@@ -137,6 +145,8 @@ class PrintWorker:
 
     def _await_decision(self, sig: str, err: str) -> str:
         with self._decision_lock:
+            if self._cancel.is_set():
+                return CHOICE_ABORT
             self._decision_pending = True
             self._decision_value = CHOICE_ABORT
             self._decision_event.clear()
@@ -191,37 +201,50 @@ class PrintWorker:
                 sig = f"#{issue.seq}" if issue.seq else f"第{i}条"
                 self._emit("item_started", index=i, total=total, sig=sig)
 
-                done = False
-                while not done:
+                result = "未执行"
+                while not self._cancel.is_set():
+                    sending = False
                     try:
                         img, pixels = render_label(issue, tmpl=self.template)
                         buf = RasterBuffer(
                             pixels=pixels, width=img.size[0], pixel_format=PixelFormat.BW1,
                         )
                         job = printer.raster_page_job(
-                            RasterSet.from_single(buf), is_text=False,
+                            RasterSet.from_single(buf), is_text=False, settings=PrintSettings(blackening=self.density),
                         )
+                        if self._cancel.is_set():
+                            break
+                        sending = True
                         await printer.send_job(job)
                         if self.gap_sec > 0:
                             await asyncio.sleep(self.gap_sec)
                         for _ in range(self.tear_feed_count):
+                            if self._cancel.is_set():
+                                break
                             await printer.feed()
+                        result = "已发送未核实"
                         success += 1
-                        done = True
-                    except Exception as e:
-                        if self._cancel.is_set():
-                            aborted = True
-                            break
-                        fail += 1
-                        choice = self._await_decision(sig=sig, err=str(e))
-                        if choice == CHOICE_RETRY:
-                            fail -= 1  # 重试不计入失败
+                        break
+                    except Exception as exc:
+                        result = "待核对" if sending else "失败"
+                        reason = "可能已出纸，请先检查纸张。" if sending else "发送前失败。"
+                        choice = self._await_decision(
+                            sig=f"Excel 第 {issue.source_row} 行 {sig}",
+                            err=f"{reason} {exc}",
+                        )
+                        if choice == CHOICE_RETRY and not self._cancel.is_set():
                             continue
-                        if choice == CHOICE_SKIP:
-                            done = True
+                        if choice == CHOICE_CONFIRMED and sending:
+                            result = "已确认出纸"
+                            success += 1
                         else:
-                            aborted = True
-                            break
+                            if choice == CHOICE_SKIP and not sending:
+                                result = "已跳过"
+                            fail += 1
+                        aborted = choice == CHOICE_ABORT
+                        break
+                self._emit("item_result", row=issue.source_row, result=result)
+                aborted = aborted or self._cancel.is_set()
                 if aborted:
                     break
                 self._emit("item_done", index=i, total=total, sig=sig, success=success, fail=fail)
@@ -250,7 +273,7 @@ class PrintWorker:
             raise RuntimeError(f"连接失败：{e}") from e
         try:
             buf = RasterBuffer(pixels=pixels, width=width, pixel_format=PixelFormat.BW1)
-            job = printer.raster_page_job(RasterSet.from_single(buf), is_text=False)
+            job = printer.raster_page_job(RasterSet.from_single(buf), is_text=False, settings=PrintSettings(blackening=self.density))
             await printer.send_job(job)
             await asyncio.sleep(3.0)
         finally:
@@ -321,9 +344,9 @@ class PrintWorker:
                             if ep is not None and ep.address:
                                 addr = ep.address
                                 break
-                    rows.append((d.name, addr, d.profile.profile_key))
+                    rows.append((d.name, addr, d.model_key))
                     # 扫描到的设备直接缓存，后续打印/测试页省掉 15 秒重扫
-                    if addr and addr.lower() == self.mac.lower():
+                    if d.model_key == config.MODEL_KEY and addr and addr.lower() == self.mac.lower():
                         self._device = d
                 self._emit("scan_done", ok=True, devices=rows,
                            cached=self._device is not None)
@@ -335,3 +358,4 @@ class PrintWorker:
         t = threading.Thread(target=_go, daemon=True)
         t.start()
         return t
+

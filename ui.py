@@ -8,23 +8,29 @@ from tkinter import filedialog, messagebox, ttk
 
 from PIL import Image, ImageTk
 
+from copy import deepcopy
+from collections import Counter
+import json
+import os
+from tkinter import simpledialog
+import re
 import config
-from excel_reader import ExcelReadError, read_issues
+from excel_reader import ExcelReadError, read_issues, sheet_names
 from label_render import render_label, render_test_page
 from printer_worker import (
-    CHOICE_ABORT, CHOICE_RETRY, CHOICE_SKIP, PrintWorker,
+    CHOICE_ABORT, CHOICE_RETRY, CHOICE_SKIP, CHOICE_CONFIRMED, CHOICE_PENDING, PrintWorker,
 )
 from template import get_default_key, load_all
 from template_editor import TemplateEditor
 
 T_MANAGE_TPL = "管理模板"
 
-WINDOW_TITLE = "CRA 监查问题打印工具"
+WINDOW_TITLE = "CRA 监查问题打印工具   V2.0"
 PREVIEW_W, PREVIEW_H = 470, 280   # 预览区像素（高度压到 280，减少整页总高）
 
 # 中文按钮文案集中放一处，方便统一改
 T_SELECT = "选择 Excel 文件"
-T_RESCAN = "扫描/连接"
+T_RESCAN = "扫描 / 换机"
 T_DISCONNECT = "断开"
 T_TEST_PAGE = "打印测试页"
 T_FEED = "走纸"
@@ -52,12 +58,23 @@ class CRAApp(tk.Tk):
         self.geometry("640x700")
 
         self._issues: list = []
+        self._busy = False
+        self._last_rows = {}
+        self._batch = []
         self._excel_path: str = ""
         self._templates: list = []
         self._preview_imgtk: ImageTk.PhotoImage | None = None
         # 参数初值直接用 config 默认值；点「开始打印」时由 _apply_settings 同步到 worker
-        self._worker = PrintWorker()
+        settings_dir = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "TD01-GCP"
+        self._device_settings = settings_dir / "device.json"
+        try:
+            address = json.loads(self._device_settings.read_text(encoding="utf-8"))["address"]
+        except (OSError, ValueError, KeyError, TypeError):
+            address = ""
+        self._worker = PrintWorker(mac=address if isinstance(address, str) else "")
 
+        self._history = {}
+        self._all_rows = []
         self._build_ui()
         self._reload_templates()
         self._fit_to_screen()
@@ -68,21 +85,18 @@ class CRAApp(tk.Tk):
         self.update_idletasks()
         sw = self.winfo_screenwidth()
         sh = self.winfo_screenheight()
-        w = max(560, min(680, sw - 60))
-        h = max(420, min(880, sh - 90))   # 留出任务栏
+        w = min(sw - 40, max(1080, self._content.winfo_reqwidth() + 500))
+        h = min(790, sh - 85)
         self.geometry(f"{w}x{h}")
-        self.minsize(520, 400)
-
-        # 除预览区外的内容约占 495px，剩下的全给预览，屏幕越小预览越矮
-        fixed_h = 495
-        ph = max(170, min(300, h - fixed_h))
-        self._canvas.config(height=ph)
-        self.update_idletasks()
+        self.minsize(min(w, 920), min(h, 520))
 
     # ---------- 模板 ----------
     def _reload_templates(self) -> None:
         """重新读取磁盘上的模板列表，并把下拉框定位到当前默认模板。"""
-        self._templates = load_all()
+        warnings = []
+        self._templates = load_all(warnings)
+        if warnings:
+            self._var_log.set("\n".join(warnings))
         self._cmb_tpl["values"] = [t.name for t in self._templates]
         dk = get_default_key()
         idx = next((i for i, t in enumerate(self._templates) if t.key == dk), 0)
@@ -96,10 +110,12 @@ class CRAApp(tk.Tk):
 
     def _on_template_change(self, _e=None) -> None:
         if self._issues:
-            self._render_preview(self._issues[0])
+            self._set_selection(self._issues)
 
     def _on_manage_templates(self) -> None:
-        sample = self._issues[0] if self._issues else None
+        if self._busy:
+            return
+        sample = None
         dlg = TemplateEditor(self, sample_issue=sample,
                              on_changed=self._reload_templates)
         self.wait_window(dlg)
@@ -118,6 +134,10 @@ class CRAApp(tk.Tk):
         style.configure("TButton", font=("Microsoft YaHei", 10))
 
         # 整个界面放进可滚动容器：窗口再小也不会裁掉底部按钮
+        footer = ttk.Frame(self, padding=(12, 6))
+        footer.pack(side="bottom", fill="x")
+        preview = ttk.Frame(self, padding=10)
+        preview.pack(side="right", fill="y")
         outer = ttk.Frame(self)
         outer.pack(fill="both", expand=True)
         self._scroll_canvas = tk.Canvas(outer, highlightthickness=0)
@@ -133,10 +153,13 @@ class CRAApp(tk.Tk):
                 scrollregion=self._scroll_canvas.bbox("all"))
 
         def _sync_width(e):
-            self._scroll_canvas.itemconfig(inner, width=e.width)
+            self._scroll_canvas.itemconfig(inner, width=max(e.width, self._content.winfo_reqwidth()))
 
         self._content.bind("<Configure>", _sync_scrollregion)
         self._scroll_canvas.bind("<Configure>", _sync_width)
+        horizontal = ttk.Scrollbar(outer, orient="horizontal", command=self._scroll_canvas.xview)
+        self._scroll_canvas.configure(xscrollcommand=horizontal.set)
+        horizontal.pack(side="bottom", fill="x")
         self._scroll_canvas.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
 
@@ -151,12 +174,12 @@ class CRAApp(tk.Tk):
         # Excel 选择
         excel_frame = ttk.Frame(self._content)
         excel_frame.pack(fill="x", **pad)
-        ttk.Label(excel_frame, text="Excel 文件：").pack(side="left")
+
         self._var_excel = tk.StringVar(value="（未选择）")
-        ttk.Label(excel_frame, textvariable=self._var_excel, foreground="#185FA5").pack(
-            side="left", fill="x", expand=True,
-        )
+        ttk.Label(self._content, textvariable=self._var_excel, wraplength=420, foreground="#185FA5").pack(anchor="w", padx=12)
         ttk.Button(excel_frame, text=T_SELECT, command=self._on_select_excel).pack(side="right")
+        ttk.Button(excel_frame, text="核对／选择／补打", command=self._select_rows).pack(side="right")
+        ttk.Button(excel_frame, text="清空", command=self._clear_task).pack(side="left")
 
         self._var_count = tk.StringVar(value="已读取：0 条问题")
         ttk.Label(self._content, textvariable=self._var_count, foreground="#5F5E5A").pack(
@@ -176,18 +199,32 @@ class CRAApp(tk.Tk):
                    command=self._on_manage_templates).pack(side="right")
 
         # 预览
-        ttk.Label(self._content, text="标签预览（第一张）：").pack(anchor="w", padx=12, pady=(8, 0))
+        preview_bar = ttk.Frame(preview)
+        preview_bar.pack(fill="x", padx=12, pady=(8, 0))
+        self._preview_position = tk.StringVar(value="无待打印标签")
+        ttk.Label(preview_bar, textvariable=self._preview_position).pack(side="left")
+        ttk.Button(preview_bar, text="上一张", command=lambda: self._step_preview(-1)).pack(side="right")
+        ttk.Button(preview_bar, text="下一张", command=lambda: self._step_preview(1)).pack(side="right")
         self._canvas = tk.Canvas(
-            self._content, width=PREVIEW_W, height=PREVIEW_H,
+            preview, width=400, height=PREVIEW_H,
             background="white", highlightthickness=1, highlightbackground="#B4B2A9",
         )
-        self._canvas.pack(padx=12, pady=4)
+        self._canvas.pack(side="left", fill="both", expand=True)
+        scroll = ttk.Scrollbar(preview, command=self._canvas.yview)
+        scroll.pack(side="right", fill="y")
+        self._canvas.config(yscrollcommand=scroll.set, background="#e7edf3")
+        self._canvas.bind("<MouseWheel>", lambda e: self._canvas.yview_scroll(-int(e.delta / 120), "units"))
+        nav = ttk.Frame(preview)
+        nav.pack(side="top", fill="x", before=self._canvas, pady=6)
+        ttk.Button(nav, text="跳转", command=self._jump).pack(side="left")
+        ttk.Button(nav, text="最长标签", command=self._longest).pack(side="left")
 
         # 打印机状态 + 控制
         printer_frame = ttk.Frame(self._content)
         printer_frame.pack(fill="x", padx=12, pady=6)
         ttk.Label(printer_frame, text="打印机：").pack(side="left")
-        ttk.Label(printer_frame, text=config.PRINTER_NAME).pack(side="left")
+        self._device_name = tk.StringVar(value="PD01 · " + (self._worker.mac[-5:] or "请选择"))
+        ttk.Label(printer_frame, textvariable=self._device_name).pack(side="left")
         ttk.Label(printer_frame, text="　状态：").pack(side="left")
         self._var_status = tk.StringVar(value=STATUS_DISCONNECTED)
         self._lbl_status = ttk.Label(printer_frame, textvariable=self._var_status, foreground="#A32D2D")
@@ -231,18 +268,18 @@ class CRAApp(tk.Tk):
 
         # 进度
         ttk.Separator(self._content, orient="horizontal").pack(fill="x", padx=8, pady=(8, 0))
-        progress_frame = ttk.Frame(self._content)
+        progress_frame = ttk.Frame(footer)
         progress_frame.pack(fill="x", padx=12, pady=6)
         self._var_progress = tk.StringVar(value="打印进度：0 / 0")
         ttk.Label(progress_frame, textvariable=self._var_progress).pack(side="left")
         self._var_current = tk.StringVar(value="")
         ttk.Label(progress_frame, textvariable=self._var_current, foreground="#5F5E5A").pack(side="right")
 
-        self._progress = ttk.Progressbar(self._content, orient="horizontal", mode="determinate")
+        self._progress = ttk.Progressbar(footer, orient="horizontal", mode="determinate")
         self._progress.pack(fill="x", padx=12, pady=(0, 6))
 
         # 主按钮
-        action_row = ttk.Frame(self._content)
+        action_row = ttk.Frame(footer)
         action_row.pack(fill="x", padx=12, pady=8)
         self._btn_start = ttk.Button(action_row, text=T_START, command=self._on_start, state="disabled")
         self._btn_start.pack(side="left", padx=(0, 8))
@@ -260,6 +297,37 @@ class CRAApp(tk.Tk):
 
         # 滚轮滚动整个界面（Spinbox/Combobox 有自己的滚轮行为，跳过避免冲突）
         self._bind_mousewheel(self._content)
+        self._locked = []
+        def collect(container):
+            for child in container.winfo_children():
+                if isinstance(child, (ttk.Spinbox, ttk.Combobox, ttk.Button)) and child not in (
+                    self._btn_disconnect, self._btn_scan, self._btn_feed, self._btn_test):
+                    self._locked.append(child)
+                collect(child)
+        collect(self._content)
+        for variable in (self._var_gap, self._var_gap_mm):
+            variable.trace_add("write", self._schedule_estimate)
+
+    def _schedule_estimate(self, *_):
+        if getattr(self, "_pending_estimate", None):
+            self.after_cancel(self._pending_estimate)
+        self._pending_estimate = self.after(250, self._refresh_estimate)
+
+    def _refresh_estimate(self):
+        self._pending_estimate = None
+        if self._issues and not self._busy:
+            self._estimate()
+
+    def _jump(self):
+        if self._issues:
+            n = simpledialog.askinteger("标签预览", "输入待打印序号", minvalue=1, maxvalue=len(self._issues), parent=self)
+            if n:
+                self._step_preview(n - 1 - self._preview_offset)
+
+    def _longest(self):
+        if self._issues and self._heights:
+            self._step_preview(self._heights.index(max(self._heights)) - self._preview_offset)
+
 
     def _sync_wraplength(self, _e=None) -> None:
         w = self._content.winfo_width()
@@ -277,56 +345,174 @@ class CRAApp(tk.Tk):
             self._bind_mousewheel(child)
 
     # ---------- 动作 ----------
-    def _on_select_excel(self) -> None:
-        path = filedialog.askopenfilename(
-            title="选择监查问题 Excel",
-            filetypes=[("Excel 文件", "*.xlsx"), ("所有文件", "*.*")],
-        )
+    def _clear_task(self):
+        if self._busy:
+            return
+        self._issues = []
+        self._all_rows = []
+        self._history.clear()
+        self._worker._issues = []
+        self._worker._exited = None
+        self._batch_result = {}
+        self._heights = []
+        self._batch = []
+        self._last_rows = {}
+        self._excel_path = ""
+        self._var_excel.set("")
+        self._var_count.set("待打印 0 条")
+        self._var_log.set("")
+        self._btn_start.config(state="disabled")
+        self._update_progress(0, 0, "")
+        self._step_preview(0)
+
+    def _on_select_excel(self):
+        if self._busy:
+            return
+        path = filedialog.askopenfilename(filetypes=[("Excel 工作簿", "*.xlsx")])
         if not path:
             return
-        self._var_log.set(f"读取中：{Path(path).name}")
-        self.update_idletasks()
+        if self._last_rows and not messagebox.askyesno("切换文件", "切换将清空本次打印结果，继续？"):
+            return
+        self._clear_task()
         try:
-            issues, notes = read_issues(path)
-        except ExcelReadError as e:
-            messagebox.showerror("Excel 读取失败", str(e))
-            self._var_log.set(f"读取失败：{e}")
+            sheets = sheet_names(path)
+            if not sheets:
+                raise ExcelReadError("没有可见工作表")
+            sheet = sheets[0]
+            if len(sheets) > 1:
+                number = simpledialog.askinteger("选择工作表", "\n".join(
+                    f"{i} {name}" for i, name in enumerate(sheets, 1)),
+                    minvalue=1, maxvalue=len(sheets), parent=self)
+                if not number:
+                    return
+                sheet = sheets[number - 1]
+            try:
+                rows, notes = read_issues(path, sheet, include_hidden=True)
+            except ExcelReadError as exc:
+                if "指定表头行" not in str(exc):
+                    raise
+                header = simpledialog.askinteger("指定表头", str(exc), minvalue=1, parent=self)
+                if not header:
+                    return
+                rows, notes = read_issues(path, sheet, include_hidden=True, header_row=header)
+        except ExcelReadError as exc:
+            messagebox.showerror("Excel 读取失败", str(exc))
             return
         self._excel_path = path
-        self._issues = issues
-        self._var_excel.set(Path(path).name)
-        self._var_count.set(f"已读取：{len(issues)} 条问题")
-        msg = f"已读取 {len(issues)} 条问题"
-        if notes:
-            msg += "（" + "；".join(notes) + "）"
-        self._var_log.set(msg)
-        self._btn_start.config(state="normal")
-        self._update_progress(0, len(issues), "")
-        self._render_preview(issues[0] if issues else None)
+        self._all_rows = rows
+        self._var_excel.set(f"{Path(path).name} / {sheet}")
+        self._var_log.set("\n".join(notes) + "\n请在 Excel 中保存筛选结果后重新导入。")
+        self._set_selection([row for row in rows if not row.hidden])
+
+    def _set_selection(self, rows):
+        self._issues = rows
+        self._var_count.set(f"待打印 {len(rows)} 条")
+        self._btn_start.config(state="normal" if rows else "disabled")
+        self._preview_offset = 0
+        self._step_preview(0)
+        self._heights = []
+        if rows:
+            self._estimate()
+
+    def _estimate(self):
+        rows = self._issues
+        if rows:
+            try:
+                template = self._current_template()
+                if not self._heights:
+                    self._heights = [render_label(row, include_gap=False, tmpl=template)[0].height for row in rows]
+                heights = sum(self._heights)
+                gap = max(0, float(self._var_gap_mm.get()))
+                paper = (heights * 25.4 / 200 + len(rows) * (6.1 + gap + 6.1 * config.TEAR_FEED_COUNT)) / 1000
+                duration = len(rows) * (max(0, float(self._var_gap.get())) + 0.7)
+                self._var_count.set(f"待打印 {len(rows)} 张 · 约 {paper:.2f} m · 约 {duration:.0f} 秒")
+            except (ValueError, tk.TclError) as exc:
+                self._var_count.set(f"请核对参数或模板：{exc}")
+
+    def _step_preview(self, step):
+        if not self._issues:
+            self._preview_position.set("无待打印标签")
+            self._render_preview(None)
+            return
+        i = min(len(self._issues) - 1, max(0, getattr(self, "_preview_offset", 0) + step))
+        self._preview_offset = i
+        self._preview_position.set(f"{i + 1}/{len(self._issues)} · Excel 第 {self._issues[i].source_row} 行")
+        self._render_preview(self._issues[i])
+
+    def _select_rows(self):
+        rows = getattr(self, "_all_rows", [])
+        if self._busy or not rows:
+            return
+        dialog = tk.Toplevel(self)
+        dialog.title("选择待打印行")
+        dialog.transient(self)
+        dialog.grab_set()
+        frame = ttk.Frame(dialog)
+        frame.pack(fill="both", expand=True)
+        bar = ttk.Scrollbar(frame)
+        bar.pack(side="right", fill="y")
+        listing = tk.Listbox(frame, width=72, height=16, selectmode="extended",
+                             exportselection=False, yscrollcommand=bar.set)
+        listing.pack(fill="both", expand=True)
+        bar.configure(command=listing.yview)
+        selected = {row.source_row for row in self._issues}
+        for i, row in enumerate(rows):
+            state = " → ".join(self._history.get(row.source_row, [])) or self._last_rows.get(row.source_row, "")
+            listing.insert("end", f"Excel {row.source_row} 行  {row.seq}  "
+                           f"{'隐藏  ' if row.hidden else ''}{state}  {row.desc[:35]}")
+            if row.source_row in selected:
+                listing.selection_set(i)
+        if self._history:
+            listing.selection_clear(0, "end")
+
+        def select_visible():
+            listing.selection_clear(0, "end")
+            for i, row in enumerate(rows):
+                if not row.hidden:
+                    listing.selection_set(i)
+
+        def apply():
+            chosen = [rows[i] for i in listing.curselection()]
+            hidden = sum(row.hidden for row in chosen)
+            if hidden and not messagebox.askyesno("隐藏行", f"本次包含 {hidden} 条隐藏行，继续？", parent=dialog):
+                return
+            dialog.destroy()
+            self._set_selection(chosen)
+
+        buttons = ttk.Frame(dialog)
+        buttons.pack(fill="x")
+        for title, action in (
+            ("选可见行", select_visible), ("选全部", lambda: listing.selection_set(0, "end")),
+            ("清空选择", lambda: listing.selection_clear(0, "end")), ("应用", apply),
+        ):
+            ttk.Button(buttons, text=title, command=action).pack(side="left")
+        listing.bind("<<ListboxSelect>>", lambda _e: self._render_preview(rows[listing.curselection()[-1]])
+                     if listing.curselection() else None)
+        dialog.protocol("WM_DELETE_WINDOW", lambda: (dialog.destroy(), self._set_selection(self._issues)))
 
     def _render_preview(self, issue) -> None:
         self._canvas.delete("all")
+        self._preview_imgtk = None
         if issue is None:
             self._canvas.create_text(
                 PREVIEW_W // 2, PREVIEW_H // 2, text="（无预览）",
                 fill="#888780", font=("Microsoft YaHei", 11),
             )
             return
-        img, _ = render_label(issue, include_gap=False, tmpl=self._current_template())
-        iw, ih = img.size
-        scale = min(PREVIEW_W / iw, PREVIEW_H / ih)
-        nw, nh = max(1, int(iw * scale)), max(1, int(ih * scale))
-        scaled = img.resize((nw, nh), Image.LANCZOS)
-        self._preview_imgtk = ImageTk.PhotoImage(scaled)
-        x = (PREVIEW_W - nw) // 2
-        y = (PREVIEW_H - nh) // 2
-        self._canvas.create_image(x, y, anchor="nw", image=self._preview_imgtk)
-        self._canvas.create_text(
-            x + 4, y + 4, text=f"#{issue.seq}  {issue.subject}  {issue.found_date}",
-            anchor="nw", fill="#5F5E5A", font=("Microsoft YaHei", 9),
-        )
+        try:
+            img, _ = render_label(issue, include_gap=False, tmpl=self._current_template())
+        except ValueError as exc:
+            self._canvas.create_text(200, 60, text=str(exc), width=360)
+            return
+        self._preview_imgtk = ImageTk.PhotoImage(img)
+        self._canvas.create_image(8, 16, anchor="nw", image=self._preview_imgtk)
+        self._canvas.configure(scrollregion=(0, 0, 400, img.height + 32))
+        self._canvas.yview_moveto(0)
 
     def _apply_settings(self) -> None:
+        if not (0 <= self._var_gap.get() <= 10 and 0 <= self._var_gap_mm.get() <= 20
+                and 1 <= self._var_density.get() <= 5):
+            raise ValueError("请核对浓度 1–5、间隔 0–10 秒、留白 0–20 mm")
         self._worker.gap_sec = float(self._var_gap.get())
         self._worker.tear_feed_count = config.TEAR_FEED_COUNT
         self._worker.density = int(self._var_density.get())
@@ -352,15 +538,25 @@ class CRAApp(tk.Tk):
         self._var_log.set("正在取消…")
 
     def _on_test_page(self) -> None:
-        self._apply_settings()
+        try:
+            self._apply_settings()
+        except (ValueError, tk.TclError) as exc:
+            messagebox.showerror("打印设置", str(exc))
+            return
         self._set_status(STATUS_PRINTING)
         self._var_log.set("正在打印测试页…")
         self._set_busy(True)
         self._worker.print_test_page_async()
 
     def _on_manual_feed(self) -> None:
-        n = int(self._var_manual_feed.get())
-        self._apply_settings()
+        try:
+            n = int(self._var_manual_feed.get())
+            if not 1 <= n <= 20:
+                raise ValueError("走纸次数应在 1–20 次之间")
+            self._apply_settings()
+        except (ValueError, tk.TclError) as exc:
+            messagebox.showerror("打印设置", str(exc))
+            return
         self._set_status(STATUS_PRINTING)
         self._var_log.set(f"正在走纸 {n} 次…")
         self._set_busy(True)
@@ -370,8 +566,35 @@ class CRAApp(tk.Tk):
         if not self._issues:
             messagebox.showinfo("提示", "请先选择 Excel 文件")
             return
-        self._apply_settings()
-        self._worker.template = self._current_template()
+        if self._busy:
+            return
+        if not self._worker.mac:
+            messagebox.showinfo("选择打印机", "请先扫描并选择目标 PD01")
+            return
+        if any(row.source_row in self._last_rows for row in self._issues):
+            if not messagebox.askyesno("重复打印核对", "部分选中行已尝试打印。请核对纸张，仍要继续？"):
+                return
+        try:
+            self._apply_settings()
+            if self._worker.gap_sec < 0 or not 1 <= self._worker.density <= 5:
+                raise ValueError("间隔须为非负，浓度范围为 1–5")
+            self._worker.template = deepcopy(self._current_template())
+            if not any("{desc}" in r.text for r in self._worker.template.rows):
+                raise ValueError("当前模板缺少问题描述，请添加 {desc}")
+            flagged = []
+            for row in self._issues:
+                render_label(row, tmpl=self._worker.template)
+                if any(re.search(r"(?<![0-9])(?:1[3-9][0-9]{9}|[0-9]{17}[0-9Xx])(?![0-9])", str(value))
+                       for value in vars(row).values()):
+                    flagged.append(str(row.source_row))
+            if flagged and not messagebox.askyesno("隐私核对", "以下 Excel 行疑似含手机号或身份证号，请核对："
+                    + "、".join(flagged) + "\n确认继续打印？", default="no"):
+                return
+        except Exception as exc:
+            messagebox.showerror("打印前检查失败", str(exc))
+            return
+        self._batch = list(self._issues)
+        self._batch_result = dict.fromkeys((row.source_row for row in self._batch), "未执行")
         self._set_status(STATUS_RESOLVING)
         self._var_log.set("正在查找 PD01…")
         self._set_busy(True)
@@ -388,6 +611,9 @@ class CRAApp(tk.Tk):
     # ---------- 状态机 ----------
     def _set_busy(self, busy: bool) -> None:
         """蓝牙操作期间锁住所有触发按钮，避免两个 asyncio loop 并发操作同一台打印机。"""
+        self._busy = busy
+        for control in self._locked:
+            control.state(["disabled" if busy else "!disabled"])
         state = "disabled" if busy else "normal"
         self._btn_scan.config(state=state)
         self._btn_test.config(state=state)
@@ -440,11 +666,13 @@ class CRAApp(tk.Tk):
             self._var_log.set(f"已连接（{ev['elapsed']}s）")
         elif kind == "connect_failed":
             self._set_status(STATUS_DISCONNECTED)
-            self._set_busy(False)
-            messagebox.showerror("连接失败", f"{ev.get('stage','')}\n{ev.get('err','')}")
+
             self._var_log.set(f"连接失败：{ev.get('err','')}")
         elif kind == "item_started":
             self._var_log.set(f"正在打印 {ev['sig']}（{ev['index']}/{ev['total']}）…")
+        elif kind == "item_result":
+            self._last_rows[ev["row"]] = ev["result"]
+            self._batch_result[ev["row"]] = ev["result"]
         elif kind == "item_done":
             self._update_progress(ev['index'], ev['total'], ev['sig'])
         elif kind == "needs_decision":
@@ -496,11 +724,28 @@ class CRAApp(tk.Tk):
                         "仍失败请重启 PD01 后重试。完整扫描本身就需约 20 秒，属正常。"
                     )
                 else:
-                    self._set_status(STATUS_CONNECTED)
-                    lines = ["发现的设备："] + [f"  {n}（{a}） profile={p}" for n, a, p in devs]
-                    if ev.get("cached"):
-                        lines.append("已缓存该设备，后续打印不再重扫")
-                    self._var_log.set("\n".join(lines))
+                    self._set_status("已发现")
+                    devices = [(n, a) for n, a, profile in devs if a and profile == config.MODEL_KEY]
+                    if not devices:
+                        self._var_log.set("未发现支持的 PD01")
+                        return
+                    choice = simpledialog.askinteger("选择 PD01",
+                        "\n".join(f"{i} {n} ···{a[-5:]}" for i, (n, a) in enumerate(devices, 1)),
+                        minvalue=1, maxvalue=len(devices), parent=self)
+                    if choice is None:
+                        return
+                    name, address = devices[choice - 1]
+                    if self._worker.mac != address:
+                        self._worker._forget_device()
+                    self._worker.mac = address
+                    self._device_name.set("PD01 · " + address[-5:])
+                    self._set_status("已选定")
+                    self._var_log.set(f"已选定 {name} ···{address[-5:]}，打印时连接")
+                    try:
+                        self._device_settings.parent.mkdir(parents=True, exist_ok=True)
+                        self._device_settings.write_text(json.dumps({"address": address}), encoding="utf-8")
+                    except OSError as exc:
+                        self._var_log.set(f"设备已选定，无法保存设置：{exc}")
             else:
                 self._set_status(STATUS_DISCONNECTED)
                 self._var_log.set(f"扫描失败：{ev.get('err','')}")
@@ -511,21 +756,19 @@ class CRAApp(tk.Tk):
         self._worker.decide_failure(dlg.choice)
 
     def _on_done(self, ev: dict) -> None:
-        ok = ev.get("ok", False)
-        s = ev.get("success", 0)
-        f = ev.get("fail", 0)
-        reason = ev.get("reason", "")
-        # 批量打印结束必然断开，状态回到"就绪"而不是红色"未连接"
+        for source, result in self._batch_result.items():
+            if result != "未执行":
+                self._history.setdefault(source, []).append(result)
+        counts = Counter(self._batch_result.values())
+        for row, state in self._batch_result.items():
+            if state != "未执行" or row not in self._last_rows:
+                self._last_rows[row] = state
+        summary = "，".join(f"{state} {counts[state]}" for state in (
+            "已发送未核实", "已确认出纸", "待核对", "失败", "已跳过", "未执行"))
         self._set_status(STATUS_DONE)
-        if ok:
-            messagebox.showinfo("打印完成", f"共 {s} 条，全部成功")
-        else:
-            messagebox.showwarning(
-                "打印结束",
-                f"成功 {s} 条，失败 {f} 条\n{reason}",
-            )
-        self._update_progress(s + f, s + f, "")
-        self._var_log.set(f"结束：成功 {s}，失败 {f}" + (f"（{reason}）" if reason else ""))
+        self._update_progress(len(self._batch) - counts["未执行"], len(self._batch), "")
+        self._var_log.set(summary)
+        messagebox.showinfo("本次打印结果", summary + "\n" + ev.get("reason", ""))
         self._set_busy(False)
 
     def _reset_buttons(self) -> None:
@@ -539,19 +782,25 @@ class FailureDialog(tk.Toplevel):
         self.title("打印失败")
         self.resizable(False, False)
         self.choice = CHOICE_ABORT
-        ttk.Label(self._content, text=f"{sig} 打印失败", font=("Microsoft YaHei", 12, "bold"),
+        ttk.Label(self, text=f"{sig} 打印失败", font=("Microsoft YaHei", 12, "bold"),
                   foreground="#A32D2D").pack(anchor="w", padx=14, pady=(14, 4))
-        ttk.Label(self._content, text=err, wraplength=420, justify="left",
+        ttk.Label(self, text=err, wraplength=420, justify="left",
                   foreground="#444441").pack(anchor="w", padx=14, pady=(0, 8))
-        ttk.Label(self._content, text="选择处理方式：", foreground="#5F5E5A").pack(anchor="w", padx=14)
+        ttk.Label(self, text="选择处理方式：", foreground="#5F5E5A").pack(anchor="w", padx=14)
         row = ttk.Frame(self)
         row.pack(fill="x", padx=14, pady=10)
         ttk.Button(row, text=T_RETRY, command=self._retry).pack(side="left", padx=(0, 6))
         ttk.Button(row, text=T_SKIP, command=self._skip).pack(side="left", padx=(0, 6))
         ttk.Button(row, text=T_ABORT, command=self._abort).pack(side="left")
+        if err.startswith("可能已出纸"):
+            ttk.Button(row, text="已出纸，继续", command=self._confirm).pack(side="left", padx=6)
         self.grab_set()
         self.transient(master)
         self.protocol("WM_DELETE_WINDOW", self._abort)
+
+    def _confirm(self):
+        self.choice = CHOICE_CONFIRMED
+        self.destroy()
 
     def _retry(self) -> None:
         self.choice = CHOICE_RETRY
@@ -573,3 +822,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+

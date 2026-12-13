@@ -18,6 +18,9 @@ FIELDS: dict[str, str] = {
     "seq": "问题序号",
     "subject": "筛选号",
     "found_by": "发现人员",
+    "visit": "问题所在周期",
+    "document": "文件名称",
+    "action": "整改建议",
     "found_date": "发现日期",
     "edc": "涉及EDC",
     "desc": "问题描述",
@@ -40,7 +43,12 @@ ROW_SEP = "sep"            # 虚线分隔
 ROW_TEXT = "text"          # 普通文本，支持占位符
 ROW_CHECKBOX = "checkbox"  # 底部勾选框
 
+ROW_EMPHASIS = "emphasis"
+ROW_META = "meta"
+
 ROW_KINDS = {
+    ROW_EMPHASIS: "重点行",
+    ROW_META: "辅助信息",
     ROW_TITLE: "标题（居中）",
     ROW_TEXT: "文本行",
     ROW_SEP: "分隔虚线",
@@ -84,7 +92,7 @@ class LabelTemplate:
     margin_top: int = 6
     margin_bottom: int = 8
     font: str = DEFAULT_FONT
-    checkbox: list[str] = field(default_factory=lambda: ["已关闭", "需要确认"])
+    checkbox: list[str] = field(default_factory=lambda: ["已处理", "需要确认"])
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -119,31 +127,46 @@ class LabelTemplate:
 
 
 def builtin_template() -> LabelTemplate:
-    """内置默认模板，只读。内容与改动前的硬编码版式完全一致。"""
     return LabelTemplate(
-        key=BUILTIN_KEY,
-        name="默认模板（内置·只读）",
-        builtin=True,
+        key=BUILTIN_KEY, name="日常监查精简版", builtin=True,
         rows=[
-            TemplateRow(ROW_TITLE, "监查问题整改提醒"),
-            TemplateRow(ROW_SEP, ""),
-            TemplateRow(ROW_TEXT, "#{seq} ｜ {subject} ｜ 发现：{found_date}"),
-            TemplateRow(ROW_SEP, ""),
+            TemplateRow(ROW_TITLE, "监查问题提醒"),
+            TemplateRow(ROW_EMPHASIS, "#{seq} ｜ {subject} ｜ {visit}"),
+            TemplateRow(ROW_META, "资料：{document}"),
+            TemplateRow(ROW_SEP),
             TemplateRow(ROW_TEXT, "{desc}"),
-            TemplateRow(ROW_SEP, ""),
-            TemplateRow(ROW_TEXT, "跟进：{owner}　截止：{due}"),
-            TemplateRow(ROW_CHECKBOX, ""),
+            TemplateRow(ROW_TEXT, "整改：{action}"),
+            TemplateRow(ROW_SEP),
+            TemplateRow(ROW_META, "跟进：{owner}　截止：{due}"),
+            TemplateRow(ROW_CHECKBOX),
         ],
-        title_size=20,
-        body_size=17,
-        line_height=21,
-        title_height=24,
-        margin_x=8,
-        margin_top=6,
-        margin_bottom=8,
-        font=DEFAULT_FONT,
-        checkbox=["已关闭", "需要确认"],
+        title_size=24, title_height=32, body_size=20, line_height=27,
+        margin_x=12, margin_top=9, margin_bottom=10,
+        checkbox=["已处理", "待确认"],
     )
+
+
+def builtin_templates() -> list[LabelTemplate]:
+    daily = builtin_template()
+    quality = daily.clone("builtin_quality", "质控整改版")
+    quality.rows[0].text = "质控整改提醒"
+    quality.rows[4].text = "问题：{desc}"
+    quality.rows[5].text = "整改建议：{action}"
+    daily.rows.pop(5)
+    compact = daily.clone("builtin_compact", "省纸便签版")
+    compact.rows = [
+        compact.rows[1], compact.rows[4], TemplateRow(ROW_CHECKBOX),
+    ]
+    compact.body_size, compact.line_height = 18, 23
+    compact.margin_top = compact.margin_bottom = 6
+    compact.checkbox = ["已处理"]
+    review = daily.clone("builtin_review", "研究者确认版")
+    review.rows[0].text = "请研究者确认"
+    review.rows.insert(5, TemplateRow(ROW_TEXT, "{action}"))
+    review.checkbox = ["已核实", "需沟通"]
+    for template in (quality, compact, review):
+        template.builtin = True
+    return [daily, quality, compact, review]
 
 
 # ---------- 占位符渲染 ----------
@@ -173,13 +196,13 @@ def render_row_text(tpl: str, issue: Any) -> str | None:
         parts.append(tail.rstrip())
 
     out = "".join(parts).strip()
-    return out or None
+    return out.lstrip(" ｜|　") or None
 
 
 # ---------- 磁盘读写 ----------
-def load_all() -> list[LabelTemplate]:
+def load_all(warnings=None) -> list[LabelTemplate]:
     """内置模板 + 磁盘上的用户模板。内置永远排在最前。"""
-    out = [builtin_template()]
+    out = builtin_templates()
     d = templates_dir()
     if not d.exists():
         return out
@@ -188,9 +211,21 @@ def load_all() -> list[LabelTemplate]:
             continue
         try:
             data = json.loads(p.read_text(encoding="utf-8"))
+            t = LabelTemplate.from_dict(data)
+            if not t.rows or any(r.kind not in ROW_KINDS or not isinstance(r.text, str) for r in t.rows):
+                raise ValueError("行格式错误")
+            if not (0 <= t.margin_x < 160 and 6 <= t.body_size <= 80 and 6 <= t.title_size <= 80
+                    and 0 <= t.margin_top <= 500 and 0 <= t.margin_bottom <= 500
+                    and 1 <= t.line_height <= 150 and 1 <= t.title_height <= 150):
+                raise ValueError("字号或边距异常")
+            if not isinstance(t.name, str) or not all(isinstance(v, str) for v in t.checkbox):
+                raise ValueError("名称或勾选项格式异常")
+            if warnings is not None and not Path(FONTS.get(t.font, ("", ""))[1]).is_file():
+                warnings.append(f"{p.name} 字体缺失，已使用备用字体")
         except Exception:
+            if warnings is not None:
+                warnings.append(f"{p.name} 无法读取，已跳过并保留原件")
             continue
-        t = LabelTemplate.from_dict(data)
         t.key = p.stem
         t.builtin = False  # 磁盘上的一律不是内置
         out.append(t)

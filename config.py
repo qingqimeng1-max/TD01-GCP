@@ -2,7 +2,7 @@
 
 # ---------- 打印机 ----------
 PRINTER_NAME = "PD01"
-PRINTER_MAC = "D1:06:24:28:89:BF"
+PRINTER_MAC = ""
 MODEL_KEY = "pd01_v5g"          # timiniprint 内 PD01 的型号 key
 PAPER_PRESET_KEY = "default_384r"  # 该型号唯一支持的纸张预设
 

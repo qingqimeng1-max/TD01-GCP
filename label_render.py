@@ -16,7 +16,7 @@ import config
 import template as tpl_mod
 from excel_reader import Issue
 from template import (
-    ROW_CHECKBOX, ROW_SEP, ROW_TEXT, ROW_TITLE, LabelTemplate,
+    ROW_CHECKBOX, ROW_EMPHASIS, ROW_META, ROW_SEP, ROW_TEXT, ROW_TITLE, LabelTemplate,
     get_default, render_row_text,
 )
 
@@ -77,26 +77,27 @@ def _layout(issue: Issue, tmpl: LabelTemplate) -> list[_Line]:
     out: list[_Line] = []
     for row in tmpl.rows:
         if row.kind == ROW_SEP:
-            out.append(_Line(ROW_SEP))
+            if out and out[-1].kind != ROW_SEP:
+                out.append(_Line(ROW_SEP))
         elif row.kind == ROW_CHECKBOX:
             out.append(_Line(ROW_CHECKBOX))
-        elif row.kind == ROW_TITLE:
-            out.append(_Line(ROW_TITLE, row.text))
         else:
             rendered = render_row_text(row.text, issue)
             if rendered is None:
                 continue  # 该行所有字段都为空，整行跳过
-            for seg in _wrap(rendered, body, max_w):
-                out.append(_Line(ROW_TEXT, seg))
+            size = {ROW_TITLE: tmpl.title_size, ROW_META: max(12, tmpl.body_size - 3)}.get(row.kind, tmpl.body_size)
+            font = body if size == tmpl.body_size else _font(size, tmpl.font)
+            for seg in _wrap(rendered, font, max_w - 4):
+                out.append(_Line(row.kind, seg))
     return out
 
 
 def _line_height(kind: str, tmpl: LabelTemplate) -> int:
     if kind == ROW_TITLE:
-        return tmpl.title_height
+        return max(tmpl.title_height, tmpl.title_size + 4)
     if kind == ROW_SEP:
         return 1 + config.BLOCK_GAP * 2
-    return tmpl.line_height
+    return max(tmpl.line_height, tmpl.body_size + 4)
 
 
 def render_label(
@@ -113,6 +114,9 @@ def render_label(
     if tmpl is None:
         tmpl = get_default()
 
+    from dataclasses import replace
+    tmpl = replace(tmpl, line_height=max(tmpl.line_height, tmpl.body_size + 4),
+                   title_height=max(tmpl.title_height, tmpl.title_size + 4))
     title_fnt = _font(tmpl.title_size, tmpl.font)
     body_fnt = _font(tmpl.body_size, tmpl.font)
     lines = _layout(issue, tmpl)
@@ -123,6 +127,8 @@ def render_label(
     if include_gap:
         height += config.mm_to_px(max(0.0, config.TEAR_GAP_MM))
 
+    if height > 8192:
+        raise ValueError("标签过长，请分段整理或缩小字号")
     img = Image.new("L", (config.PRINT_WIDTH, height), 255)
     draw = ImageDraw.Draw(img)
     W = config.PRINT_WIDTH
@@ -154,12 +160,14 @@ def render_label(
             y += tmpl.line_height
 
         else:
-            ty = y + (tmpl.line_height - tmpl.body_size) // 2
-            draw.text((x0, ty), ln.text, font=body_fnt, fill=0,
-                      stroke_width=config.STROKE_WIDTH)
+            size = max(12, tmpl.body_size - 3) if ln.kind == ROW_META else tmpl.body_size
+            font = body_fnt if size == tmpl.body_size else _font(size, tmpl.font)
+            ty = y + (tmpl.line_height - size) // 2
+            stroke = max(1, config.STROKE_WIDTH) if ln.kind == ROW_EMPHASIS else config.STROKE_WIDTH
+            draw.text((x0, ty), ln.text, font=font, fill=0, stroke_width=stroke)
             y += tmpl.line_height
 
-    pixels = [1 if v < 128 else 0 for v in img.getdata()]
+    pixels = [1 if v < 128 else 0 for v in img.tobytes()]
     return img, pixels
 
 
@@ -173,6 +181,8 @@ def _draw_checkboxes(draw: ImageDraw.ImageDraw, y: int, fnt, tmpl: LabelTemplate
     n = len(labels)
     col_w = (config.PRINT_WIDTH - tmpl.margin_x * 2) // max(1, n)
 
+    if any(fnt.getlength(label) + box + 6 > col_w for label in labels):
+        raise ValueError("勾选项超宽，请缩短文字或减少选项")
     for i, label in enumerate(labels):
         x = tmpl.margin_x + i * col_w
         draw.rectangle([(x, top), (x + box, top + box)], outline=0, width=1)
@@ -199,5 +209,5 @@ def render_test_page() -> tuple[Image.Image, list[int]]:
         draw.point((i, y + 34), fill=0)
 
     draw.text((140, y + 2), "实心/空心/点线", font=fnt, fill=0)
-    pixels = [1 if v < 128 else 0 for v in img.getdata()]
+    pixels = [1 if v < 128 else 0 for v in img.tobytes()]
     return img, pixels

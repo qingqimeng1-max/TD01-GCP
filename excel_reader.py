@@ -11,6 +11,9 @@ import openpyxl
 
 # 标准字段 -> 可识别的表头别名（不区分大小写，忽略空格与全角括号内容）
 FIELD_ALIASES: dict[str, list[str]] = {
+    "visit": ["问题所在周期", "访视周期", "访视"],
+    "document": ["文件名称", "文件名"],
+    "action": ["整改建议"],
     "seq": ["问题序号", "序号", "问题编号", "编号", "问题号"],
     "subject": ["筛选号", "受试者编号", "受试者号", "筛选编号", "入组号"],
     "found_by": ["发现人员", "发现人", "监查员", "监察员"],
@@ -27,6 +30,11 @@ DATE_FIELDS = ("found_date", "due")
 @dataclass
 class Issue:
     """一条待打印的监查问题。"""
+    source_row: int = 0
+    hidden: bool = False
+    visit: str = ""
+    document: str = ""
+    action: str = ""
     seq: str = ""
     subject: str = ""
     found_by: str = ""
@@ -49,39 +57,6 @@ def _norm(header: Any) -> str:
     s = re.sub(r"[（(][^）)]*[）)]", "", s)   # 去掉括号及其中内容
     s = re.sub(r"\s+", "", s)
     return s.lower()
-
-
-def _build_lookup(headers: list[Any]) -> dict[int, str]:
-    """把列序号映射到标准字段名。先精确匹配，再包含匹配。"""
-    normed = {i: _norm(h) for i, h in enumerate(headers)}
-    lookup: dict[int, str] = {}
-    taken: set[str] = set()
-
-    # 第一轮：精确匹配
-    for i, h in normed.items():
-        if not h:
-            continue
-        for field, aliases in FIELD_ALIASES.items():
-            if field in taken:
-                continue
-            if h in {_norm(a) for a in aliases}:
-                lookup[i] = field
-                taken.add(field)
-                break
-
-    # 第二轮：包含匹配（兜底，处理表头带了额外前后缀的情况）
-    for i, h in normed.items():
-        if i in lookup or not h:
-            continue
-        for field, aliases in FIELD_ALIASES.items():
-            if field in taken:
-                continue
-            if any(_norm(a) in h or h in _norm(a) for a in aliases if _norm(a)):
-                lookup[i] = field
-                taken.add(field)
-                break
-
-    return lookup
 
 
 def _fmt_date(value: Any) -> str:
@@ -107,64 +82,65 @@ def _fmt_cell(value: Any) -> str:
     return str(value).strip()
 
 
-def read_issues(path: str, sheet: str | None = None) -> tuple[list[Issue], list[str]]:
-    """读取 Excel，返回 (问题列表, 提示信息列表)。
-
-    提示信息用于界面展示，例如跳过了多少空行、哪些字段没匹配到。
-    """
+def sheet_names(path):
     try:
-        wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
-    except Exception as e:
-        raise ExcelReadError(f"无法打开 Excel 文件：{e}") from e
+        wb = openpyxl.load_workbook(path, read_only=True)
+        try:
+            return [ws.title for ws in wb if ws.sheet_state == "visible"]
+        finally:
+            wb.close()
+    except Exception as exc:
+        raise ExcelReadError(f"无法打开工作簿：{exc}") from exc
 
-    ws = wb[sheet] if sheet else wb.worksheets[0]
-    rows = list(ws.iter_rows(values_only=True))
-    wb.close()
 
-    if not rows:
-        raise ExcelReadError("Excel 是空的")
+def read_issues(path, sheet=None, *, include_hidden=False, header_row=None):
+    try:
+        wb = openpyxl.load_workbook(path, data_only=True)
+        try:
+            ws = wb[sheet] if sheet else next(w for w in wb if w.sheet_state == "visible")
+            return _read_sheet(ws, include_hidden, header_row)
+        finally:
+            wb.close()
+    except ExcelReadError:
+        raise
+    except Exception as exc:
+        raise ExcelReadError(f"无法读取工作表：{exc}") from exc
 
-    # 找表头行：前 10 行里第一个非空行
-    header_idx = None
-    for i, row in enumerate(rows[:10]):
-        if any(_norm(c) for c in row):
-            header_idx = i
-            break
-    if header_idx is None:
-        raise ExcelReadError("找不到表头行")
 
-    headers = list(rows[header_idx])
-    lookup = _build_lookup(headers)
-
-    notes: list[str] = []
-    if "desc" not in lookup.values():
-        raise ExcelReadError(
-            "找不到「问题描述」列。当前读到的表头："
-            + "、".join(str(h) for h in headers if _norm(h))
-        )
-
-    missing = [f for f in ("seq", "subject", "owner") if f not in lookup.values()]
-    if missing:
-        names = {"seq": "问题序号", "subject": "筛选号", "owner": "整改跟进人姓名"}
-        notes.append("未识别到列（已留空）：" + "、".join(names[m] for m in missing))
-
-    issues: list[Issue] = []
-    skipped = 0
-    for row in rows[header_idx + 1:]:
-        if not any(_norm(c) for c in row):
+def _read_sheet(ws, include_hidden, header_row):
+    aliases = {field: {_norm(a) for a in names if a not in {"问题", "编号"}}
+               for field, names in FIELD_ALIASES.items()}
+    header_rows = [header_row] if header_row else range(1, min(10, ws.max_row) + 1)
+    candidates = [(n, {field: [c.column for c in ws[n] if _norm(c.value) in names]
+                       for field, names in aliases.items()}) for n in header_rows]
+    candidates = [(n, mapping) for n, mapping in candidates if mapping["desc"]]
+    if len(candidates) != 1:
+        raise ExcelReadError("无法唯一识别表头，请指定表头行或核对「问题描述」列")
+    n, mapping = candidates[0]
+    duplicates = [field for field, cols in mapping.items() if len(cols) > 1]
+    if duplicates:
+        raise ExcelReadError("表头存在重复候选列，请在 Excel 核对：" + "、".join(duplicates))
+    issues, notes, hidden_count = [], [], 0
+    for row in ws.iter_rows(min_row=n + 1):
+        if not any(c.value is not None for c in row):
             continue
-        data: dict[str, str] = {}
-        for col, field in lookup.items():
-            raw = row[col] if col < len(row) else None
-            data[field] = _fmt_date(raw) if field in DATE_FIELDS else _fmt_cell(raw)
+        data = {}
+        for field, cols in mapping.items():
+            if not cols:
+                continue
+            c = row[cols[0] - 1]
+            if field in {"subject", "seq"} and isinstance(c.value, int) and re.fullmatch(r"0+", c.number_format):
+                data[field] = str(c.value).zfill(len(c.number_format))
+            else:
+                data[field] = _fmt_date(c.value) if field in DATE_FIELDS else _fmt_cell(c.value)
+        source_row = row[0].row
         if not data.get("desc"):
-            skipped += 1
+            notes.append(f"第 {source_row} 行缺少描述，请检查空值或公式缓存")
             continue
-        issues.append(Issue(**data))
-
-    if skipped:
-        notes.append(f"已跳过 {skipped} 行问题描述为空的记录")
-    if not issues:
-        raise ExcelReadError("没有读到任何有效问题（问题描述列全为空）")
-
+        dimension = ws.row_dimensions.get(source_row)
+        hidden = bool(dimension and dimension.hidden)
+        hidden_count += hidden
+        if include_hidden or not hidden:
+            issues.append(Issue(source_row=source_row, hidden=hidden, **data))
+    notes.insert(0, f"隐藏有效行 {hidden_count} 条，当前范围 {len(issues)} 条")
     return issues, notes

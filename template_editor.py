@@ -18,15 +18,16 @@ from scrollframe import bind_wheel_to, fit_window, make_scrollable
 import template as tpl
 from template import (
     BUILTIN_KEY, FIELDS, FONTS, ROW_CHECKBOX, ROW_KINDS, ROW_SEP,
-    ROW_TEXT, ROW_TITLE, LabelTemplate, TemplateRow,
+    ROW_TEXT, ROW_TITLE, ROW_EMPHASIS, ROW_META, LabelTemplate, TemplateRow,
     delete, get_default_key, load_all, save, set_default,
 )
 
 PREVIEW_W, PREVIEW_H = 360, 400
 SAMPLE = Issue(
-    seq="1", subject="S08001", found_by="孟庆琪", found_date="2026-03-31",
+    seq="1", subject="S08001", found_by="示例甲", found_date="2026-03-31",
+    visit="C2D1", document="筛选期病历", action="请核对原始记录。",
     edc="否", desc="筛选期病历体格检查记录未见记录头颈部，只记录了其他及“等”体格检查，未明确描述",
-    owner="孟亚莉", due="2026-04-15",
+    owner="示例乙", due="2026-04-15",
 )
 
 
@@ -255,7 +256,7 @@ class TemplateEditor(tk.Toplevel):
         fc.bind("<<ComboboxSelected>>",
                 lambda e, i=idx, v=fld, c=fc, w=ent: self._insert_field(w, v, c))
 
-        editable = not locked and row.kind in (ROW_TEXT, ROW_TITLE)
+        editable = not locked and row.kind in (ROW_TEXT, ROW_TITLE, ROW_EMPHASIS, ROW_META)
         cb.config(state="disabled" if locked else "readonly")
         ent.config(state="normal" if editable else "disabled")
         fc.config(state="readonly" if editable else "disabled")
